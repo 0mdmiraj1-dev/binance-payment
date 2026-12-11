@@ -12,6 +12,8 @@ import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Update
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 /** Kinds of rows kept in local history. */
@@ -48,6 +50,8 @@ data class TxEntity(
     val note: String? = null,
     val link: String? = null,
     val errorMessage: String? = null,
+    /** Binance Pay bizType, needed to look up a pending payment's status later. */
+    val bizType: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
 )
 
@@ -67,6 +71,9 @@ interface TxDao {
 
     @Query("SELECT * FROM transactions WHERE id = :id")
     suspend fun get(id: Long): TxEntity?
+
+    @Query("SELECT * FROM transactions WHERE type = :type AND status = :status")
+    suspend fun byTypeAndStatus(type: String, status: String): List<TxEntity>
 
     @Query("SELECT COUNT(*) FROM transactions WHERE externalId = :externalId")
     suspend fun countByExternalId(externalId: String): Int
@@ -89,11 +96,17 @@ interface TxDao {
     suspend fun clearBefore(before: Long)
 }
 
-@Database(entities = [TxEntity::class], version = 1, exportSchema = false)
+@Database(entities = [TxEntity::class], version = 2, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun txDao(): TxDao
 
     companion object {
+        private val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE transactions ADD COLUMN bizType TEXT")
+            }
+        }
+
         @Volatile private var instance: AppDatabase? = null
 
         fun get(context: Context): AppDatabase =
@@ -102,7 +115,7 @@ abstract class AppDatabase : RoomDatabase() {
                     context.applicationContext,
                     AppDatabase::class.java,
                     "paylink.db"
-                ).build().also { instance = it }
+                ).addMigrations(MIGRATION_1_2).build().also { instance = it }
             }
     }
 }

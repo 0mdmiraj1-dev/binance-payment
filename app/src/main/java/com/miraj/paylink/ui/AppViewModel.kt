@@ -102,7 +102,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var priceCache: Map<String, Double> = emptyMap()
 
     init {
-        if (hasCredentials) refreshBalance()
+        if (hasCredentials) {
+            refreshBalance()
+            viewModelScope.launch { reconcilePending() }
+        }
     }
 
     // ---------------- Settings ----------------
@@ -179,8 +182,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         else -> priceCache[asset.uppercase()]?.let { it * amount }
     }
 
+    /**
+     * USD value used to enforce limits. Stablecoins are 1:1; any other coin gets a fresh
+     * price from Binance every time (never the cached one), or null if none is available.
+     */
     private suspend fun toUsd(asset: String, amount: Double): Double? {
-        usdValue(asset, amount)?.let { return it }
+        if (asset.uppercase() in STABLECOINS) return amount
         val price = runCatching { client.usdtPrice(asset) }.getOrNull() ?: return null
         priceCache = priceCache + (asset.uppercase() to price)
         return price * amount
@@ -253,52 +260,89 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Called only after the user taps Confirm in the confirmation dialog. */
     fun confirmPay(qr: ParsedQr, amount: Double, currency: String) {
-        if (pay is PayStep.Sending) return // guard against double taps
+        // Take the guard synchronously, before any suspension, so a second tap can't get past it.
+        // Sending also hides Cancel in the UI.
+        if (pay !is PayStep.Ready) return
+        val ready = pay
+        pay = PayStep.Sending(qr, amount, currency)
         viewModelScope.launch {
-            // Re-check right before sending in case the balance or usage changed.
+            // Re-check right before sending in case the balance, price or usage changed.
             val check = checkPayment(amount, currency)
             if (check.error != null) {
+                pay = ready
                 showPayCheckError(check)
                 return@launch
             }
-            pay = PayStep.Sending(qr, amount, currency)
-            var rowId = 0L
-            try {
-                val result = client.confirmPayment(qr, amount, currency)
-                rowId = dao.insert(
-                    TxEntity(
-                        externalId = result.payOrderId.ifBlank { null },
-                        type = TxType.PAY,
-                        status = TxStatus.PROCESSING,
-                        amount = amount,
-                        currency = currency,
-                        usdAmount = result.usdAmount ?: check.usd,
-                        counterparty = qr.payee,
-                        note = qr.description.ifBlank { null },
-                    )
+            // Save the attempt first so it counts toward today's limit even if the app loses
+            // the response after Binance has accepted the payment.
+            val rowId = dao.insert(
+                TxEntity(
+                    type = TxType.PAY,
+                    status = TxStatus.PROCESSING,
+                    amount = amount,
+                    currency = currency,
+                    usdAmount = check.usd,
+                    counterparty = qr.payee,
+                    note = qr.description.ifBlank { null },
+                    bizType = qr.bizType,
                 )
-                val final = poll(result.payOrderId, qr.bizType)
-                val row = dao.get(rowId)
-                when (final) {
-                    "SUCCESS" -> {
-                        row?.let { dao.update(it.copy(status = TxStatus.SUCCESS)) }
-                        pay = PayStep.Done(true, "Payment sent", "${amount.toPlain()} $currency to 「${qr.payee}」\nOrder ${result.payOrderId}")
-                    }
-                    "FAILED", "FAIL" -> {
-                        row?.let { dao.update(it.copy(status = TxStatus.FAILED, errorMessage = "Payment failed")) }
-                        pay = PayStep.Done(false, "Payment failed", "Binance reported the payment as failed. No money should have left your wallet.")
-                    }
-                    else -> {
-                        pay = PayStep.Done(false, "Still processing", "Binance hasn't confirmed it yet. Check History in a minute.\nOrder ${result.payOrderId}")
-                    }
-                }
-            } catch (e: Exception) {
-                if (rowId != 0L) dao.get(rowId)?.let { dao.update(it.copy(status = TxStatus.FAILED, errorMessage = friendly(e))) }
-                val insufficient = (e as? BinanceException)?.code == -7110
+            )
+            val result = try {
+                client.confirmPayment(qr, amount, currency)
+            } catch (e: BinanceException) {
+                // Binance answered and refused: nothing was paid.
+                dao.get(rowId)?.let { dao.update(it.copy(status = TxStatus.FAILED, errorMessage = friendly(e))) }
+                val insufficient = e.code == -7110
                 pay = PayStep.Done(false, if (insufficient) "Insufficient Balance" else "Payment failed", friendly(e))
+                refreshBalance()
+                return@launch
+            } catch (e: Exception) {
+                // No answer (timeout, dropped connection): the payment may or may not have gone through.
+                dao.get(rowId)?.let {
+                    dao.update(it.copy(errorMessage = "Outcome unknown: ${friendly(e)}. Check the Binance app before paying again."))
+                }
+                pay = PayStep.Done(
+                    false,
+                    "Status unknown",
+                    "The connection dropped before Binance replied, so the payment may have gone through. " +
+                        "Check Pay history in the Binance app before trying again. It still counts toward today's limit."
+                )
+                refreshBalance()
+                return@launch
+            }
+
+            dao.get(rowId)?.let {
+                dao.update(it.copy(externalId = result.payOrderId.ifBlank { null }, usdAmount = result.usdAmount ?: check.usd))
+            }
+            when (poll(result.payOrderId, qr.bizType)) {
+                "SUCCESS" -> {
+                    dao.get(rowId)?.let { dao.update(it.copy(status = TxStatus.SUCCESS)) }
+                    pay = PayStep.Done(true, "Payment sent", "${amount.toPlain()} $currency to 「${qr.payee}」\nOrder ${result.payOrderId}")
+                }
+                "FAILED", "FAIL" -> {
+                    dao.get(rowId)?.let { dao.update(it.copy(status = TxStatus.FAILED, errorMessage = "Payment failed")) }
+                    pay = PayStep.Done(false, "Payment failed", "Binance reported the payment as failed. No money should have left your wallet.")
+                }
+                else -> {
+                    pay = PayStep.Done(false, "Still processing", "Binance hasn't confirmed it yet. Open History and tap sync to update it.\nOrder ${result.payOrderId}")
+                }
             }
             refreshBalance()
         }
+    }
+
+    /** Looks up payments still marked PROCESSING and records their final status. */
+    private suspend fun reconcilePending(): Int {
+        var updated = 0
+        for (tx in dao.byTypeAndStatus(TxType.PAY, TxStatus.PROCESSING)) {
+            val orderId = tx.externalId ?: continue // no order id: outcome unknown, left for the user to check
+            val status = runCatching { client.queryPaymentStatus(orderId, tx.bizType ?: "C2C_QR_CODE") }.getOrNull()
+            when (status) {
+                "SUCCESS" -> { dao.update(tx.copy(status = TxStatus.SUCCESS)); updated++ }
+                "FAILED", "FAIL" -> { dao.update(tx.copy(status = TxStatus.FAILED, errorMessage = "Payment failed")); updated++ }
+            }
+        }
+        return updated
     }
 
     private suspend fun poll(payOrderId: String, bizType: String): String {
@@ -403,7 +447,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
                 val added = dao.insertIgnore(rows).count { it != -1L }
-                syncMessage = "Synced. $added new transaction(s)."
+                val resolved = reconcilePending()
+                syncMessage = "Synced. $added new transaction(s)" +
+                    (if (resolved > 0) ", $resolved pending payment(s) updated." else ".")
             } catch (e: Exception) {
                 syncMessage = "Sync failed: ${friendly(e)}"
             }
