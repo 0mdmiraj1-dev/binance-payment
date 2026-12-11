@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- Two linked rounded squares: "pay link" -->
+    <path android:fillColor="#00000000" android:strokeColor="#F0B429" android:strokeWidth="6"
+        android:pathData="M34,46 h18 a8,8 0 0 1 8,8 v0 a8,8 0 0 1 -8,8 h-18 a8,8 0 0 1 -8,-8 v0 a8,8 0 0 1 8,-8 z" />
+    <path android:fillColor="#00000000" android:strokeColor="#3DD9B3" android:strokeWidth="6"
+        android:pathData="M56,46 h18 a8,8 0 0 1 8,8 v0 a8,8 0 0 1 -8,8 h-18 a8,8 0 0 1 -8,-8 v0 a8,8 0 0 1 8,-8 z" />
+</vector>
